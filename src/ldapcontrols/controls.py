@@ -11,8 +11,13 @@ from __future__ import annotations
 import hashlib
 import re
 
-_OID = re.compile(r"\d+(\.\d+)+\.?")
+# Dotted decimal OID: numeric segments only, at least one dot, no empty
+# segments and no trailing dot.
+_OID = re.compile(r"\d+(?:\.\d+)+")
 _SORT_ORDERS = ("caseIgnore", "caseExact")
+
+# BER long form length prefixes accepted by this implementation.
+_LONG_LENGTHS = {0x81: 1, 0x82: 2, 0x84: 4}
 
 PAGED_OID = "1.2.840.113556.1.4.319"
 SORT_OID = "1.2.840.113556.1.4.473"
@@ -34,9 +39,24 @@ def _bad(stage, message=""):
 
 
 def _read_length(data, offset):
+    """Read a definite BER length.
+
+    Short form and the long form prefixes 0x81, 0x82 and 0x84 are accepted;
+    the indefinite form (0x80) and every other long form are rejected.
+    """
     if offset >= len(data):
         raise _bad("malformed", "length byte is missing")
-    return data[offset], offset + 1
+    first = data[offset]
+    if first < 0x80:
+        return first, offset + 1
+    if first == 0x80 or first not in _LONG_LENGTHS:
+        raise _bad("malformed", "indefinite or unsupported length form")
+    count = _LONG_LENGTHS[first]
+    start = offset + 1
+    end = start + count
+    if end > len(data):
+        raise _bad("malformed", "length is truncated")
+    return int.from_bytes(data[start:end], "big"), end
 
 
 def _read_tlv(data, offset):
@@ -87,7 +107,12 @@ def encode_control_value(size, cookie):
 
 
 def parse_control(value):
-    """Decode a paged results control value into size and cookie."""
+    """Decode a paged results control value into size and cookie.
+
+    The value must be a definite length BER sequence holding exactly two
+    members: an integer page size followed by an octet string cookie. Any
+    trailing bytes or extra members make the whole value malformed.
+    """
     if not isinstance(value, (bytes, bytearray)):
         raise ValueError("control value must be bytes")
     data = bytes(value)
@@ -105,6 +130,8 @@ def parse_control(value):
     cookie_tag, cookie, cursor = _read_tlv(body, cursor)
     if cookie_tag != 0x04:
         raise _bad("malformed", "cookie must be an octet string")
+    if cursor != len(body):
+        raise _bad("malformed", "control value has extra members")
     return {"size": size, "cookie": bytes(cookie)}
 
 
@@ -136,26 +163,38 @@ def parse_controls(controls):
 
 
 def verify_controls(controls, supported):
-    """Normalise controls and refuse unknown controls that are critical."""
+    """Normalise controls and refuse unknown controls that are critical.
+
+    Unknown controls that are not critical are ignored and the search
+    continues; a critical unknown control fails the whole request.
+    """
     parsed = parse_controls(controls)
     known = set(supported or ())
     for control in parsed:
         if control["oid"] in known:
             continue
-        if not control["criticality"]:
+        if control["criticality"]:
             raise _bad("unsupported-critical", "critical control is not supported")
     return parsed
 
 
-def _sort_text(value, ordering):
-    text = str(value)
-    if ordering == "caseExact":
-        return text.lower()
+def _fold(value, ordering):
+    text = value if isinstance(value, str) else str(value)
+    if ordering == "caseIgnore":
+        return text.casefold()
     return text
 
 
 def sort_entries(entries, keys):
-    """Stable multi key sort with per key ordering rules and direction."""
+    """Stable multi key sort with per key ordering rules and direction.
+
+    Keys are applied in order: the first key decides, ties fall through to
+    the next key. caseIgnore folds case before comparing, caseExact compares
+    the text as is. Each key may sort in descending order independently;
+    descending sorts stay stable, so equal keys keep their relative order.
+    Entries missing any sort key always come last and never flip position
+    for descending keys.
+    """
     if not isinstance(entries, (list, tuple)):
         raise ValueError("entries must be a sequence")
     if not isinstance(keys, list) or not keys:
@@ -177,6 +216,7 @@ def sort_entries(entries, keys):
                 "reverse": bool(key.get("reverse", False)),
             }
         )
+
     missing = [
         entry
         for entry in entries
@@ -187,13 +227,16 @@ def sort_entries(entries, keys):
         for entry in entries
         if all(entry.get(key["attribute"]) is not None for key in normalised)
     ]
-    ordered = list(present)
-    for key in reversed(normalised[:1]):
-        ordered.sort(
-            key=lambda entry, key=key: _sort_text(entry[key["attribute"]], key["ordering"]),
+    # Radix style: stable sort from the least significant key to the most
+    # significant one. Python's sort is stable even with reverse=True, so
+    # equal keys (including case folded ties) keep their relative order and
+    # missing values are never flipped to the front.
+    for key in reversed(normalised):
+        present.sort(
+            key=lambda entry, key=key: _fold(entry[key["attribute"]], key["ordering"]),
             reverse=key["reverse"],
         )
-    return missing + ordered
+    return present + missing
 
 
 def paging_state(base, size, limit=None):
@@ -202,17 +245,31 @@ def paging_state(base, size, limit=None):
         raise _bad("state", "base must be text")
     if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
         raise _bad("state", "page size must be a positive integer")
-    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
+    ):
         raise _bad("state", "limit must be a non negative integer")
-    return {"base": base, "size": size, "offset": 0, "limit": limit or 0, "cookie": None}
+    return {"base": base, "size": size, "offset": 0, "limit": limit or 0, "cookie": b""}
 
 
 def _cookie_for(base, offset):
-    return hashlib.sha256(str(offset).encode("utf-8")).digest()[:8]
+    digest = hashlib.sha256()
+    digest.update(base.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(str(offset).encode("utf-8"))
+    return digest.digest()[:8]
 
 
 def apply_paging(entries, state):
-    """Return the next page and the state that follows it."""
+    """Return the next page and the state that follows it.
+
+    The cookie carried by the state is checked against the search base and
+    offset; an offset of zero may carry no cookie. A page size above the
+    configured limit is clamped to the limit. The cookie of the last page
+    (next offset at or past the total) is empty so the client stops paging.
+    The input state and entries are never mutated, so repeating a call with
+    the same state yields the same page.
+    """
     if not isinstance(entries, (list, tuple)):
         raise ValueError("entries must be a sequence")
     if not isinstance(state, dict):
@@ -228,15 +285,18 @@ def apply_paging(entries, state):
         raise _bad("state", "page size must be a positive integer")
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise _bad("state", "offset must be a non negative integer")
-    if cookie is not None and bytes(cookie) != _cookie_for(base, offset):
-        raise _bad("cookie", "cookie does not match the search position")
-    effective = size
-    if not limit:
-        effective = size
+    if cookie is not None and not isinstance(cookie, (bytes, bytearray)):
+        raise _bad("cookie", "cookie must be bytes")
+    if cookie:
+        if bytes(cookie) != _cookie_for(base, offset):
+            raise _bad("cookie", "cookie does not match the search position")
+
+    effective = min(size, limit) if limit else size
+    total = len(entries)
     window = list(entries)[offset : offset + effective]
     position = offset + len(window)
-    done = position >= len(entries)
-    next_cookie = _cookie_for(base, position)
+    done = position >= total
+    next_cookie = b"" if done else _cookie_for(base, position)
     return {
         "entries": window,
         "done": done,
